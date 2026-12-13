@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Rust local sharing demo</title>
+    <style>
+      :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #172033; background: #f3f6fb; }
+      * { box-sizing: border-box; }
+      body { margin: 0; }
+      header { padding: 1.5rem max(1rem, calc((100% - 960px) / 2)); background: #172033; color: white; }
+      header h1 { margin: 0; font-size: 1.4rem; }
+      header p { margin: .25rem 0 0; color: #cbd5e1; }
+      main { max-width: 960px; margin: 1.5rem auto; padding: 0 1rem; }
+      section, .panel { background: white; border: 1px solid #dbe2ed; border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
+      label { display: block; font-weight: 600; margin: .5rem 0 .25rem; }
+      input, select, textarea, button { font: inherit; }
+      input, select, textarea { width: 100%; padding: .65rem; border: 1px solid #b9c4d5; border-radius: 7px; }
+      textarea { min-height: 220px; font-family: ui-monospace, monospace; }
+      button { border: 0; border-radius: 7px; padding: .65rem .9rem; margin: .6rem .4rem 0 0; background: #2457d6; color: white; cursor: pointer; }
+      button.secondary { background: #e7edf7; color: #172033; }
+      .muted { color: #5f6b7c; font-size: .9rem; }
+      .status { min-height: 1.5rem; color: #2457d6; }
+      code { overflow-wrap: anywhere; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Rust real-time sharing demo</h1>
+      <p>Local-only sample data · in-memory · resets when the server restarts</p>
+    </header>
+    <main>
+      <section id="login-panel">
+        <h2>Sign in to the demo</h2>
+        <p class="muted">Demo account: <code>demo@example.test</code> / <code>DemoPassword123!</code></p>
+        <form id="login-form">
+          <label for="email">Email</label>
+          <input id="email" type="email" value="demo@example.test" autocomplete="username" required>
+          <label for="password">Password</label>
+          <input id="password" type="password" value="DemoPassword123!" autocomplete="current-password" required>
+          <button type="submit">Sign in</button>
+          <button type="button" class="secondary" id="register-button">Register this account</button>
+        </form>
+      </section>
+
+      <div id="app" hidden>
+        <section>
+          <strong id="user-label"></strong>
+          <button type="button" class="secondary" id="logout-button">Sign out</button>
+          <p class="status" id="status" role="status"></p>
+        </section>
+
+        <div class="grid">
+          <section>
+            <h2>Shared rooms</h2>
+            <label for="rooms">Your rooms</label>
+            <select id="rooms"></select>
+            <button type="button" id="create-room-button">Create room</button>
+            <label for="invite-code">Join with invite code</label>
+            <input id="invite-code" placeholder="Paste an invite code">
+            <button type="button" id="join-room-button">Join room</button>
+            <p class="muted">Demo invite: <code>demo-room-invite-2026</code></p>
+            <p class="muted">Share the invite code with another local account to collaborate.</p>
+          </section>
+
+          <section>
+            <h2>Documents</h2>
+            <label for="documents">Room documents</label>
+            <select id="documents"></select>
+            <label for="document-key">Document key</label>
+            <input id="document-key" value="welcome" maxlength="100">
+            <button type="button" class="secondary" id="load-document-button">Load</button>
+          </section>
+        </div>
+
+        <section>
+          <h2>Edit JSON document</h2>
+          <textarea id="document-value" spellcheck="false">{}</textarea>
+          <button type="button" id="save-document-button">Save and broadcast</button>
+          <p class="muted">Updates use versions to prevent overwriting a newer edit. Open another browser window to see live events.</p>
+        </section>
+      </div>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      let currentRoom = null;
+      let currentVersion = null;
+      let socket = null;
+
+      function setStatus(message) { $("status").textContent = message; }
+      async function api(path, options = {}) {
+        const headers = { ...(options.body ? { "Content-Type": "application/json" } : {}), ...options.headers };
+        const response = await fetch(path, { credentials: "same-origin", ...options, headers });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
+        return body;
+      }
+
+      async function loadRooms(selectedId) {
+        const rooms = await api("/api/rooms");
+        $("rooms").replaceChildren(...rooms.map((room) => new Option(room.name, room.id)));
+        if (selectedId) $("rooms").value = selectedId;
+        if ($("rooms").value) await openRoom($("rooms").value);
+      }
+
+      async function openRoom(roomId) {
+        currentRoom = roomId;
+        currentVersion = null;
+        $("document-key").value = "welcome";
+        $("document-value").value = "{}";
+        if (socket) socket.close();
+        const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+        socket = new WebSocket(`${scheme}//${location.host}/api/rooms/${encodeURIComponent(roomId)}/connect`);
+        socket.onopen = () => setStatus("Live updates connected");
+        socket.onclose = () => setStatus("Live updates disconnected");
+        socket.onerror = () => setStatus("WebSocket connection error");
+        socket.onmessage = (message) => {
+          const event = JSON.parse(message.data);
+          if (event.type === "resync") {
+            setStatus("Updates were missed; reload the document");
+            return;
+          }
+          setStatus(`Live update: ${event.key} v${event.version} by ${event.updated_by}`);
+          if (event.key === $("document-key").value) {
+            currentVersion = event.version;
+            $("document-value").value = JSON.stringify(event.value, null, 2);
+            loadDocuments();
+          }
+        };
+        await loadDocuments();
+      }
+
+      async function loadDocuments() {
+        const docs = await api(`/api/rooms/${encodeURIComponent(currentRoom)}/documents`);
+        $("documents").replaceChildren(...docs.map((doc) => new Option(`${doc.key} (v${doc.version})`, doc.key)));
+        if (docs.length && !$("documents").value) $("documents").value = docs[0].key;
+        if ($("documents").value) {
+          $("document-key").value = $("documents").value;
+          await loadDocument();
+        }
+      }
+
+      async function loadDocument() {
+        const key = $("document-key").value.trim();
+        if (!key || !currentRoom) return;
+        const document = await api(`/api/rooms/${encodeURIComponent(currentRoom)}/documents/${encodeURIComponent(key)}`);
+        currentVersion = document.version;
+        $("document-value").value = JSON.stringify(document.value, null, 2);
+      }
+
+      async function showApp(user) {
+        $("login-panel").hidden = true;
+        $("app").hidden = false;
+        $("user-label").textContent = `Signed in as ${user.email}`;
+        await loadRooms();
+      }
+
+      $("login-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          const user = await api("/api/auth/login", {
+            method: "POST",
+            body: JSON.stringify({ email: $("email").value, password: $("password").value })
+          });
+          await showApp(user);
+        } catch (error) { alert(error.message); }
+      });
+
+      $("register-button").addEventListener("click", async () => {
+        try {
+          const user = await api("/api/auth/register", {
+            method: "POST",
+            body: JSON.stringify({ email: $("email").value, password: $("password").value })
+          });
+          await showApp(user);
+        } catch (error) { alert(error.message); }
+      });
+
+      $("logout-button").addEventListener("click", async () => {
+        if (socket) socket.close();
+        await api("/api/auth/logout", { method: "POST" });
+        $("app").hidden = true;
+        $("login-panel").hidden = false;
+      });
+      $("rooms").addEventListener("change", () => openRoom($("rooms").value).catch((error) => setStatus(error.message)));
+      $("documents").addEventListener("change", () => {
+        $("document-key").value = $("documents").value;
+        loadDocument().catch((error) => setStatus(error.message));
+      });
+      $("load-document-button").addEventListener("click", () => loadDocument().catch((error) => setStatus(error.message)));
+      $("create-room-button").addEventListener("click", async () => {
+        const name = prompt("Room name");
+        if (!name) return;
+        try {
+          const result = await api("/api/rooms", { method: "POST", body: JSON.stringify({ name }) });
+          $("invite-code").value = result.invite_code;
+          await loadRooms(result.room.id);
+        } catch (error) { setStatus(error.message); }
+      });
+      $("join-room-button").addEventListener("click", async () => {
+        try {
+          const room = await api("/api/rooms/join", {
+            method: "POST",
+            body: JSON.stringify({ invite_code: $("invite-code").value.trim() })
+          });
+          await loadRooms(room.id);
+        } catch (error) { setStatus(error.message); }
+      });
+      $("save-document-button").addEventListener("click", async () => {
+        try {
+          const key = $("document-key").value.trim();
+          const value = JSON.parse($("document-value").value);
+          const body = { value };
+          if (currentVersion !== null) body.expected_version = currentVersion;
+          const result = await api(`/api/rooms/${encodeURIComponent(currentRoom)}/documents/${encodeURIComponent(key)}`, {
+            method: "PUT",
+            body: JSON.stringify(body)
+          });
+          currentVersion = result.version;
+          setStatus(`Saved ${key} v${result.version}`);
+          await loadDocuments();
+        } catch (error) { setStatus(error.message); }
+      });
+
+      api("/api/auth/me").then(showApp).catch(() => {});
+    </script>
+  </body>
+</html>
