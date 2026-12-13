@@ -5,7 +5,7 @@ rooms, JSON documents, and real-time WebSocket updates. It uses only local
 in-memory demo data: there is no Cloudflare account, database, cache, queue, or
 other hosted service. All data resets when the process stops.
 
-## Run
+## Run locally with Axum
 
 Install Rust, then start the server:
 
@@ -22,6 +22,22 @@ Open <http://127.0.0.1:3000>. The page is prefilled with the demo login:
 Register another temporary account in a second browser window and join the
 demo room with the invite code to try live collaboration.
 
+## Run on Cloudflare Workers
+
+Install the `worker-build` binary with `cargo install worker-build`, then start
+the Worker locally or deploy it:
+
+```sh
+npx wrangler dev
+npx wrangler deploy
+```
+
+Wrangler serves the UI from `static/` and routes `/api/*` to the Rust Worker.
+The API uses in-memory demo state per Worker isolate; it is not durable or
+shared between isolates. Room WebSocket updates remain available in the local
+Axum server, but require a Durable Object implementation before they can be
+used on Cloudflare Workers.
+
 ## Demo API
 
 - `POST /api/auth/register` — create an in-memory account and sign in
@@ -37,6 +53,8 @@ demo room with the invite code to try live collaboration.
   include `expected_version` to update an existing document
 - `GET /api/rooms/{room_id}/connect` — authenticated WebSocket for room updates
 - `GET /health` — local server health
+- `GET /api/health` — JSON Worker health check
+- `POST /api/test` — echo a JSON request body
 
 Passwords are hashed with Argon2id and session tokens are random and stored as
 hashes. This intentionally remains a demo: data and sessions are memory-only,
